@@ -907,13 +907,10 @@ int kgsl_pwrscale_init(struct device *dev, const char *governor)
 	if (data->ctxt_aware_enable) {
 		if (of_property_read_u32(device->pdev->dev.of_node,
 				"qcom,ca-target-pwrlevel",
-				&data->bin.ctxt_aware_target_pwrlevel))
-			data->bin.ctxt_aware_target_pwrlevel = 1;
-
-		if ((data->bin.ctxt_aware_target_pwrlevel < 0) ||
-			(data->bin.ctxt_aware_target_pwrlevel >
-						pwr->num_pwrlevels))
-			data->bin.ctxt_aware_target_pwrlevel = 1;
+				&data->bin.ctxt_aware_target_pwrlevel) ||
+		    data->bin.ctxt_aware_target_pwrlevel >= profile->max_state)
+			data->bin.ctxt_aware_target_pwrlevel =
+				min_t(u32, 1, profile->max_state - 1);
 
 		if (of_property_read_u32(device->pdev->dev.of_node,
 				"qcom,ca-busy-penalty",

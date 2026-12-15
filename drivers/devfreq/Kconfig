@@ -72,6 +72,13 @@ config DEVFREQ_GOV_QCOM_ADRENO_TZ
 	  Sets the frequency using a "on-demand" algorithm.
 	  This governor is unlikely to be useful for other devices.
 
+config ADRENO_IDLER
+	bool "Adreno Idler for the MSM Adreno TZ governor"
+	depends on DEVFREQ_GOV_QCOM_ADRENO_TZ=y
+	help
+	  Prefer the lowest active GPU level after sustained low activity.
+	  Revert to normal TrustZone decisions as soon as activity returns.
+
 config DEVFREQ_GOV_CPUFREQ
 	tristate "CPUfreq"
 	depends on CPU_FREQ

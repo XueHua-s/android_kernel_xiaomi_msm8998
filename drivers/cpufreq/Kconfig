@@ -225,6 +225,13 @@ config CPU_FREQ_GOV_CONSERVATIVE
 
 	  If in doubt, say N.
 
+config SAGIT_THERMAL_VOTE
+	bool "Independent big-cluster frequency ceiling for sagit"
+	depends on MACH_SAGIT && CPU_FREQ && SMP
+	help
+	  Add a root-only ceiling vote for the big cluster. Zero withdraws
+	  only this vote. Earlier CPU frequency limits remain in effect.
+
 config CPU_BOOST
 	tristate "Event base short term CPU freq boost"
 	depends on CPU_FREQ

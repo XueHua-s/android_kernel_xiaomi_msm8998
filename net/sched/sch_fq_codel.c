@@ -648,7 +648,13 @@ static struct Qdisc_ops fq_codel_qdisc_ops __read_mostly = {
 
 static int __init fq_codel_module_init(void)
 {
-	return register_qdisc(&fq_codel_qdisc_ops);
+	int ret = register_qdisc(&fq_codel_qdisc_ops);
+
+#ifdef CONFIG_NET_SCH_DEFAULT_FQ_CODEL
+	if (!ret && qdisc_set_default(fq_codel_qdisc_ops.id))
+		pr_warn("fq_codel: failed to set default qdisc\n");
+#endif
+	return ret;
 }
 
 static void __exit fq_codel_module_exit(void)

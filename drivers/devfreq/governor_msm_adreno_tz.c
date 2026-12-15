@@ -347,7 +347,7 @@ static int tz_get_target_freq(struct devfreq *devfreq, unsigned long *freq,
 {
 	int result = 0;
 	struct devfreq_msm_adreno_tz_data *priv = devfreq->data;
-	struct devfreq_dev_status stats;
+	struct devfreq_dev_status stats = { 0 };
 	int val, level = 0;
 	unsigned int scm_data[4];
 	int context_count = 0;
@@ -368,6 +368,13 @@ static int tz_get_target_freq(struct devfreq *devfreq, unsigned long *freq,
 
 	/* Update the GPU load statistics */
 	compute_work_load(&stats, priv, devfreq);
+#ifdef CONFIG_ADRENO_IDLER
+	if (adreno_idler_target(priv, &stats, devfreq->profile, freq)) {
+		priv->bin.total_time = 0;
+		priv->bin.busy_time = 0;
+		return 0;
+	}
+#endif
 	/*
 	 * Do not waste CPU cycles running this algorithm if
 	 * the GPU just started, or if less than FLOOR time
@@ -399,8 +406,11 @@ static int tz_get_target_freq(struct devfreq *devfreq, unsigned long *freq,
 		scm_data[1] = priv->bin.total_time;
 		scm_data[2] = priv->bin.busy_time;
 		scm_data[3] = context_count;
-		__secure_tz_update_entry3(scm_data, sizeof(scm_data),
-					&val, sizeof(val), priv);
+		result = __secure_tz_update_entry3(scm_data, sizeof(scm_data),
+						  &val, sizeof(val), priv);
+		/* Legacy SCM returns a signed delta directly, v2 returns status. */
+		if (priv->is_64 && result)
+			val = 0;
 	}
 	priv->bin.total_time = 0;
 	priv->bin.busy_time = 0;
@@ -409,11 +419,9 @@ static int tz_get_target_freq(struct devfreq *devfreq, unsigned long *freq,
 	 * If the decision is to move to a different level, make sure the GPU
 	 * frequency changes.
 	 */
-	if (val) {
-		level += val;
-		level = max(level, 0);
-		level = min_t(int, level, devfreq->profile->max_state - 1);
-	}
+	if (val)
+		level += clamp(val, -level,
+			       (int)devfreq->profile->max_state - 1 - level);
 
 	*freq = devfreq->profile->freq_table[level];
 	return 0;
@@ -448,7 +456,7 @@ static int tz_notify(struct notifier_block *nb, unsigned long type, void *devp)
 static int tz_start(struct devfreq *devfreq)
 {
 	struct devfreq_msm_adreno_tz_data *priv;
-	unsigned int tz_pwrlevels[MSM_ADRENO_MAX_PWRLEVELS + 1];
+	unsigned int tz_pwrlevels[MSM_ADRENO_MAX_PWRLEVELS + 1] = { 0 };
 	int i, out, ret;
 	unsigned int version;
 
@@ -467,6 +475,7 @@ static int tz_start(struct devfreq *devfreq)
 	partner_gpu_profile = gpu_profile;
 
 	priv = devfreq->data;
+	priv->idler_low_us = 0;
 	priv->nb.notifier_call = tz_notify;
 
 	out = 1;
@@ -524,6 +533,8 @@ static int tz_suspend(struct devfreq *devfreq)
 	struct devfreq_msm_adreno_tz_data *priv = devfreq->data;
 	unsigned int scm_data[2] = {0, 0};
 	__secure_tz_reset_entry2(scm_data, sizeof(scm_data), priv->is_64);
+
+	priv->idler_low_us = 0;
 
 	priv->bin.total_time = 0;
 	priv->bin.busy_time = 0;

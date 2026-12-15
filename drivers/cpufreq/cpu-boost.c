@@ -47,49 +47,67 @@ static struct delayed_work input_boost_rem;
 static u64 last_input_time;
 #define MIN_INPUT_INTERVAL (150 * USEC_PER_MSEC)
 
+/* Accept a common frequency or space-separated CPU:frequency pairs. */
+static int parse_input_boost_freq(const char *buf, bool apply)
+{
+	unsigned int cpu, val;
+
+	buf = skip_spaces(buf);
+	if (!strchr(buf, ':')) {
+		if (kstrtouint(buf, 10, &val))
+			return -EINVAL;
+		if (apply) {
+			for_each_possible_cpu(cpu)
+				WRITE_ONCE(per_cpu(sync_info, cpu).input_boost_freq,
+					   val);
+		}
+		return 0;
+	}
+
+	while (*buf) {
+		/* Two decimal u32 values, signs, separator and terminator. */
+		char token[24], *sep;
+		const char *next = strchr(buf, ' ');
+		size_t len = next ? next - buf : strlen(buf);
+
+		if (!len || len >= sizeof(token))
+			return -EINVAL;
+		memcpy(token, buf, len);
+		token[len] = '\0';
+		sep = strchr(token, ':');
+		if (!sep)
+			return -EINVAL;
+		*sep++ = '\0';
+		if (kstrtouint(token, 10, &cpu) ||
+		    cpu >= nr_cpu_ids || !cpu_possible(cpu) ||
+		    kstrtouint(sep, 10, &val))
+			return -EINVAL;
+		if (apply)
+			WRITE_ONCE(per_cpu(sync_info, cpu).input_boost_freq, val);
+		if (!next)
+			break;
+		buf = skip_spaces(next + 1);
+	}
+	return 0;
+}
+
 static int set_input_boost_freq(const char *buf, const struct kernel_param *kp)
 {
-	int i, ntokens = 0;
-	unsigned int val, cpu;
-	const char *cp = buf;
+	unsigned int cpu;
 	bool enabled = false;
 
-	while ((cp = strpbrk(cp + 1, " :")))
-		ntokens++;
-
-	/* single number: apply to all CPUs */
-	if (!ntokens) {
-		if (sscanf(buf, "%u\n", &val) != 1)
-			return -EINVAL;
-		for_each_possible_cpu(i)
-			per_cpu(sync_info, i).input_boost_freq = val;
-		goto check_enable;
-	}
-
-	/* CPU:value pair */
-	if (!(ntokens % 2))
+	/* Reject the whole write before touching a per-CPU setting. */
+	if (!buf || parse_input_boost_freq(buf, false) ||
+	    parse_input_boost_freq(buf, true))
 		return -EINVAL;
 
-	cp = buf;
-	for (i = 0; i < ntokens; i += 2) {
-		if (sscanf(cp, "%u:%u", &cpu, &val) != 2)
-			return -EINVAL;
-		if (cpu > num_possible_cpus())
-			return -EINVAL;
-
-		per_cpu(sync_info, cpu).input_boost_freq = val;
-		cp = strchr(cp, ' ');
-		cp++;
-	}
-
-check_enable:
-	for_each_possible_cpu(i) {
-		if (per_cpu(sync_info, i).input_boost_freq) {
+	for_each_possible_cpu(cpu) {
+		if (per_cpu(sync_info, cpu).input_boost_freq) {
 			enabled = true;
 			break;
 		}
 	}
-	input_boost_enabled = enabled;
+	WRITE_ONCE(input_boost_enabled, enabled);
 
 	return 0;
 }
@@ -142,7 +160,9 @@ static int boost_adjust_notify(struct notifier_block *nb, unsigned long val,
 			 cpu, policy->min);
 		pr_debug("CPU%u boost min: %u kHz\n", cpu, ib_min);
 
-		cpufreq_verify_within_limits(policy, ib_min, UINT_MAX);
+		/* An input boost must never override a stricter ceiling. */
+		cpufreq_verify_within_limits(policy, min(ib_min, policy->max),
+					     policy->max);
 
 		pr_debug("CPU%u policy min after boost: %u kHz\n",
 			 cpu, policy->min);
@@ -207,7 +227,7 @@ static void do_input_boost(struct work_struct *work)
 	pr_debug("Setting input boost min for all CPUs\n");
 	for_each_possible_cpu(i) {
 		i_sync_info = &per_cpu(sync_info, i);
-		i_sync_info->input_boost_min = i_sync_info->input_boost_freq;
+		i_sync_info->input_boost_min = READ_ONCE(i_sync_info->input_boost_freq);
 	}
 
 	/* Update policies for all online CPUs */
@@ -231,7 +251,7 @@ static void cpuboost_input_event(struct input_handle *handle,
 {
 	u64 now;
 
-	if (!input_boost_enabled)
+	if (!READ_ONCE(input_boost_enabled))
 		return;
 
 	now = ktime_to_us(ktime_get());

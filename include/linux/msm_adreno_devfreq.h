@@ -25,6 +25,7 @@ struct xstats {
 
 struct devfreq_msm_adreno_tz_data {
 	struct notifier_block nb;
+	u32 idler_low_us;
 	struct {
 		s64 total_time;
 		s64 busy_time;
@@ -51,6 +52,13 @@ struct devfreq_msm_adreno_tz_data {
 	bool disable_busy_time_burst;
 	bool ctxt_aware_enable;
 };
+
+#ifdef CONFIG_ADRENO_IDLER
+bool adreno_idler_target(struct devfreq_msm_adreno_tz_data *priv,
+			 const struct devfreq_dev_status *stats,
+			 const struct devfreq_dev_profile *profile,
+			 unsigned long *freq);
+#endif
 
 struct msm_adreno_extended_profile {
 	struct devfreq_msm_adreno_tz_data *private_data;

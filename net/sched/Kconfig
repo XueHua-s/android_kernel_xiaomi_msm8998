@@ -262,6 +262,12 @@ config NET_SCH_CODEL
 
 	  If unsure, say N.
 
+config NET_SCH_DEFAULT_FQ_CODEL
+	bool "Use fq_codel as the default qdisc"
+	depends on NET_SCH_FQ_CODEL=y
+	help
+	  Use fq_codel for new devices after the built-in qdisc registers.
+
 config NET_SCH_FQ_CODEL
 	tristate "Fair Queue Controlled Delay AQM (FQ_CODEL)"
 	help
