@@ -1383,6 +1383,10 @@ struct super_block {
 	const struct xattr_handler **s_xattr;
 
 	const struct fscrypt_operations	*s_cop;
+#if IS_ENABLED(CONFIG_FS_ENCRYPTION)
+	struct fscrypt_legacy_key *s_fscrypt_legacy_keys;
+	bool s_fscrypt_managed;
+#endif
 
 	struct hlist_bl_head	s_anon;		/* anonymous dentries for (nfs) exporting */
 	struct list_head	s_mounts;	/* list of mounts; _not_ for fs use */
@@ -1471,6 +1475,8 @@ struct super_block {
 };
 
 extern struct timespec current_fs_time(struct super_block *sb);
+
+extern struct timespec current_time(struct inode *inode);
 
 /*
  * Snapshotting support.

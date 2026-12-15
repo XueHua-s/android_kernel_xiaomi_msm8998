@@ -449,6 +449,10 @@ try_again:
 				ipv6_iface_scope_id(&sin6->sin6_addr,
 						    inet6_iif(skb));
 		}
+		err = BPF_CGROUP_RUN_SA_PROG_LOCK(sk, (struct sockaddr *)sin6,
+						  BPF_CGROUP_UDP6_RECVMSG);
+		if (err)
+			goto out_free;
 		*addr_len = sizeof(*sin6);
 	}
 
@@ -976,6 +980,25 @@ static void udp_v6_flush_pending_frames(struct sock *sk)
 	}
 }
 
+static int udpv6_pre_connect(struct sock *sk, struct sockaddr *uaddr,
+			     int addr_len)
+{
+	/* The following checks are replicated from __ip6_datagram_connect()
+	 * and intended to prevent BPF program called below from accessing
+	 * bytes that are out of the bound specified by user in addr_len.
+	 */
+	if (uaddr->sa_family == AF_INET) {
+		if (__ipv6_only_sock(sk))
+			return -EAFNOSUPPORT;
+		return udp_pre_connect(sk, uaddr, addr_len);
+	}
+
+	if (addr_len < SIN6_LEN_RFC2133)
+		return -EINVAL;
+
+	return BPF_CGROUP_RUN_PROG_INET6_CONNECT_LOCK(sk, uaddr);
+}
+
 /**
  *	udp6_hwcsum_outgoing  -  handle outgoing HW checksumming
  *	@sk:	socket we are sending on
@@ -1202,6 +1225,11 @@ do_udp_sendmsg:
 	memset(&fl6, 0, sizeof(fl6));
 
 	if (sin6) {
+		err = BPF_CGROUP_RUN_SA_PROG_LOCK(sk, (struct sockaddr *)sin6,
+						  BPF_CGROUP_UDP6_SENDMSG);
+		if (err)
+			return err;
+
 		if (sin6->sin6_port == 0)
 			return -EINVAL;
 
@@ -1531,6 +1559,7 @@ struct proto udpv6_prot = {
 	.name		   = "UDPv6",
 	.owner		   = THIS_MODULE,
 	.close		   = udp_lib_close,
+	.pre_connect	   = udpv6_pre_connect,
 	.connect	   = ip6_datagram_connect,
 	.disconnect	   = udp_disconnect,
 	.ioctl		   = udp_ioctl,

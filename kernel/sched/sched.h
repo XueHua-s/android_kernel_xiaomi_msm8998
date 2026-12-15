@@ -5,6 +5,8 @@
 #include <linux/sched/smt.h>
 #include <linux/sched/deadline.h>
 #include <linux/mutex.h>
+#include <linux/psi.h>
+#include <linux/sched/loadavg.h>
 #include <linux/spinlock.h>
 #include <linux/stop_machine.h>
 #include <linux/irq_work.h>
@@ -1106,6 +1108,9 @@ extern int group_balance_cpu(struct sched_group *sg);
 static inline void sched_ttwu_pending(void) { }
 
 #endif /* CONFIG_SMP */
+
+static inline struct rq *__task_rq_lock(struct task_struct *p);
+static inline void __task_rq_unlock(struct rq *rq);
 
 #include "stats.h"
 #include "auto_group.h"

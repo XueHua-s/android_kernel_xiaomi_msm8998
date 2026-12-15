@@ -11,6 +11,7 @@
 #include <keys/user-type.h>
 #include <linux/scatterlist.h>
 #include <linux/ratelimit.h>
+#include <linux/fscrypt_legacy_keyring.h>
 #include <crypto/aes.h>
 #include <crypto/sha.h>
 #include <crypto/skcipher.h>
@@ -123,13 +124,26 @@ invalid:
 }
 
 /* Find the master key, then derive the inode's actual encryption key */
-static int find_and_derive_key(const struct inode *inode,
+static int find_and_derive_key(struct inode *inode, struct fscrypt_info *ci,
 			       const struct fscrypt_context *ctx,
 			       u8 *derived_key, unsigned int derived_keysize)
 {
 	struct key *key;
 	const struct fscrypt_key *payload;
 	int err;
+
+	/* Managed F2FS keys never fall back to a task keyring after removal. */
+	if (READ_ONCE(inode->i_sb->s_fscrypt_managed)) {
+		u8 *raw = kmalloc(FS_MAX_KEY_SIZE, GFP_NOFS);
+
+		if (!raw)
+			return -ENOMEM;
+		err = fscrypt_legacy_get_key(inode, ci, raw);
+		if (!err)
+			err = derive_key_aes(raw, ctx, derived_key, derived_keysize);
+		kzfree(raw);
+		return err;
+	}
 
 	key = find_and_lock_process_key(FS_KEY_DESC_PREFIX,
 					ctx->master_key_descriptor,
@@ -204,10 +218,11 @@ static void put_crypt_info(struct fscrypt_info *ci)
 
 	crypto_free_skcipher(ci->ci_ctfm);
 	crypto_free_cipher(ci->ci_essiv_tfm);
+	fscrypt_legacy_put_key(ci);
 	kmem_cache_free(fscrypt_info_cachep, ci);
 }
 
-static int derive_essiv_salt(const u8 *key, int keysize, u8 *salt)
+int fscrypt_sha256(const u8 *key, int keysize, u8 *salt)
 {
 	struct crypto_shash *tfm = READ_ONCE(essiv_hash_tfm);
 
@@ -230,11 +245,14 @@ static int derive_essiv_salt(const u8 *key, int keysize, u8 *salt)
 	}
 
 	{
+		int err;
 		SHASH_DESC_ON_STACK(desc, tfm);
 		desc->tfm = tfm;
 		desc->flags = 0;
 
-		return crypto_shash_digest(desc, key, keysize, salt);
+		err = crypto_shash_digest(desc, key, keysize, salt);
+		memzero_explicit(desc, sizeof(*desc) + crypto_shash_descsize(tfm));
+		return err;
 	}
 }
 
@@ -251,7 +269,7 @@ static int init_essiv_generator(struct fscrypt_info *ci, const u8 *raw_key,
 
 	ci->ci_essiv_tfm = essiv_tfm;
 
-	err = derive_essiv_salt(raw_key, keysize, salt);
+	err = fscrypt_sha256(raw_key, keysize, salt);
 	if (err)
 		goto out;
 
@@ -283,8 +301,8 @@ int fscrypt_get_encryption_info(struct inode *inode)
 	u8 *raw_key = NULL;
 	int res;
 
-	if (inode->i_crypt_info)
-		return 0;
+	if (READ_ONCE(inode->i_crypt_info))
+		return fscrypt_legacy_revoked(inode) ? -ENOKEY : 0;
 
 	res = fscrypt_initialize(inode->i_sb->s_cop->flags);
 	if (res)
@@ -315,6 +333,7 @@ int fscrypt_get_encryption_info(struct inode *inode)
 	if (!crypt_info)
 		return -ENOMEM;
 
+	crypt_info->ci_legacy_key = NULL;
 	crypt_info->ci_flags = ctx.flags;
 	crypt_info->ci_data_mode = ctx.contents_encryption_mode;
 	crypt_info->ci_filename_mode = ctx.filenames_encryption_mode;
@@ -338,7 +357,7 @@ int fscrypt_get_encryption_info(struct inode *inode)
 	if (!raw_key)
 		goto out;
 
-	res = find_and_derive_key(inode, &ctx, raw_key, mode->keysize);
+	res = find_and_derive_key(inode, crypt_info, &ctx, raw_key, mode->keysize);
 	if (res)
 		goto out;
 
@@ -379,13 +398,15 @@ int fscrypt_get_encryption_info(struct inode *inode)
 			goto out;
 		}
 	}
-	if (cmpxchg(&inode->i_crypt_info, NULL, crypt_info) == NULL)
+	if (fscrypt_legacy_publish(inode, crypt_info))
 		crypt_info = NULL;
 out:
 	if (res == -ENOKEY)
 		res = 0;
 	put_crypt_info(crypt_info);
 	kzfree(raw_key);
+	if (!res && fscrypt_legacy_revoked(inode))
+		return -ENOKEY;
 	return res;
 }
 EXPORT_SYMBOL(fscrypt_get_encryption_info);

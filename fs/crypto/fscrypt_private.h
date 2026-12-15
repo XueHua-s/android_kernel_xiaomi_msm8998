@@ -61,7 +61,16 @@ struct fscrypt_info {
 	struct crypto_skcipher *ci_ctfm;
 	struct crypto_cipher *ci_essiv_tfm;
 	u8 ci_master_key[FS_KEY_DESCRIPTOR_SIZE];
+	struct fscrypt_legacy_key *ci_legacy_key;
+	struct inode *ci_inode;
+	struct list_head ci_legacy_node;
 };
+
+int fscrypt_sha256(const u8 *key, int keysize, u8 *digest);
+int fscrypt_legacy_get_key(struct inode *inode, struct fscrypt_info *ci,
+			   u8 *raw);
+bool fscrypt_legacy_publish(struct inode *inode, struct fscrypt_info *ci);
+void fscrypt_legacy_put_key(struct fscrypt_info *ci);
 
 typedef enum {
 	FS_DECRYPT = 0,

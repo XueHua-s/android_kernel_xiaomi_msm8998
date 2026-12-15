@@ -5317,7 +5317,46 @@ static int memory_events_show(struct seq_file *m, void *v)
 	return 0;
 }
 
+/*
+ * The v2 memory.stat ABI reports subtree totals. Retain the 4.4 page and
+ * fault accounting and expose only counters that this kernel collects.
+ */
+static int memory_stat_show(struct seq_file *m, void *v)
+{
+	static const char * const names[] = {
+		[MEM_CGROUP_STAT_CACHE] = "file",
+		[MEM_CGROUP_STAT_RSS] = "anon",
+		[MEM_CGROUP_STAT_RSS_HUGE] = "anon_thp",
+		[MEM_CGROUP_STAT_FILE_MAPPED] = "file_mapped",
+		[MEM_CGROUP_STAT_DIRTY] = "file_dirty",
+		[MEM_CGROUP_STAT_WRITEBACK] = "file_writeback",
+	};
+	struct mem_cgroup *memcg = mem_cgroup_from_css(seq_css(m)), *iter;
+	u64 pages[ARRAY_SIZE(names)] = {};
+	u64 lru[NR_LRU_LISTS] = {}, faults = 0, major_faults = 0;
+	unsigned int i;
+
+	for_each_mem_cgroup_tree(iter, memcg) {
+		for (i = 0; i < ARRAY_SIZE(names); i++)
+			pages[i] += mem_cgroup_read_stat(iter, i);
+		for (i = 0; i < NR_LRU_LISTS; i++)
+			lru[i] += mem_cgroup_nr_lru_pages(iter, BIT(i));
+		faults += mem_cgroup_read_events(iter, MEM_CGROUP_EVENTS_PGFAULT);
+		major_faults += mem_cgroup_read_events(iter, MEM_CGROUP_EVENTS_PGMAJFAULT);
+	}
+	for (i = 0; i < ARRAY_SIZE(names); i++)
+		seq_printf(m, "%s %llu\n", names[i], pages[i] * PAGE_SIZE);
+	for (i = 0; i < NR_LRU_LISTS; i++)
+		seq_printf(m, "%s %llu\n", mem_cgroup_lru_names[i], lru[i] * PAGE_SIZE);
+	seq_printf(m, "pgfault %llu\npgmajfault %llu\n", faults, major_faults);
+	return 0;
+}
+
 static struct cftype memory_files[] = {
+	{
+		.name = "stat",
+		.seq_show = memory_stat_show,
+	},
 	{
 		.name = "current",
 		.flags = CFTYPE_NOT_ON_ROOT,

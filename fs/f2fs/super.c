@@ -24,6 +24,7 @@
 #include <linux/sysfs.h>
 #include <linux/quota.h>
 
+#include <linux/fscrypt_legacy_keyring.h>
 #include "f2fs.h"
 #include "node.h"
 #include "segment.h"
@@ -913,6 +914,14 @@ static int f2fs_drop_inode(struct inode *inode)
 		return 0;
 	}
 	ret = generic_drop_inode(inode);
+#ifdef CONFIG_F2FS_FS_ENCRYPTION
+	/* A busy file can become dirty again after the removal sync. Keep
+	 * it for normal writeback and let a later eviction retry reclaim it.
+	 */
+	if (!ret && !(inode->i_state & I_DIRTY_ALL) &&
+	    fscrypt_legacy_revoked(inode))
+		ret = 1;
+#endif
 	trace_f2fs_drop_inode(inode, ret);
 	return ret;
 }
@@ -1015,6 +1024,9 @@ static void f2fs_put_super(struct super_block *sb)
 	int i;
 	bool dropped;
 
+#ifdef CONFIG_F2FS_FS_ENCRYPTION
+	fscrypt_legacy_destroy_keys(sb);
+#endif
 	f2fs_quota_off_umount(sb);
 
 	/* prevent remaining shrinker jobs */
