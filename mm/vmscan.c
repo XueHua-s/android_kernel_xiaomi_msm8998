@@ -987,6 +987,13 @@ static unsigned long shrink_page_list(struct list_head *page_list,
 
 		if (!sc->may_unmap && page_mapped(page))
 			goto keep_locked;
+#if defined(CONFIG_MACH_SAGIT) && defined(CONFIG_PROCESS_RECLAIM)
+		/* Recheck under the page lock before allocating swap. */
+		if (sc->target_vma && (!PageAnon(page) || !PageSwapBacked(page) ||
+		    PageKsm(page) || PageCompound(page) || PageSwapCache(page) ||
+		    page_mapcount(page) != 1))
+			goto keep_locked;
+#endif
 
 		/* Double the slab pressure for mapped and swapcache pages */
 		if (page_mapped(page) || PageSwapCache(page))
@@ -1109,7 +1116,7 @@ static unsigned long shrink_page_list(struct list_head *page_list,
 		if (PageAnon(page) && !PageSwapCache(page)) {
 			if (!(sc->gfp_mask & __GFP_IO))
 				goto keep_locked;
-			if (!add_to_swap(page, page_list))
+			if (!add_to_swap(page, page_list, !!sc->target_vma))
 				goto activate_locked;
 			may_enter_fs = 1;
 
@@ -1347,7 +1354,8 @@ unsigned long reclaim_pages_from_list(struct list_head *page_list,
 
 	unsigned long nr_reclaimed;
 	struct page *page;
-	unsigned long dummy1, dummy2, dummy3, dummy4, dummy5;
+	unsigned long dummy1 = 0, dummy2 = 0, dummy3 = 0;
+	unsigned long dummy4 = 0, dummy5 = 0;
 
 	list_for_each_entry(page, page_list, lru)
 		ClearPageActive(page);

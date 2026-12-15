@@ -33,6 +33,7 @@
 #include <linux/oom.h>
 #include <linux/frontswap.h>
 #include <linux/swapfile.h>
+#include <linux/sizes.h>
 #include <linux/export.h>
 
 #include <asm/pgtable.h>
@@ -79,6 +80,35 @@ PLIST_HEAD(swap_avail_head);
 DEFINE_SPINLOCK(swap_avail_lock);
 
 struct swap_info_struct *swap_info[MAX_SWAPFILES];
+
+#if defined(CONFIG_MACH_SAGIT) && defined(CONFIG_PROCESS_RECLAIM)
+/*
+ * Keep at least 256 MiB free. The initial check uses type -1. Check again
+ * after slot allocation, before attaching that slot to an anonymous page.
+ * A swapoff or a second swap device must not redirect a targeted write.
+ */
+bool sagit_reclaim_zram_ready(int type)
+{
+	struct swap_info_struct *si;
+	bool found = false;
+
+	spin_lock(&swap_lock);
+	plist_for_each_entry(si, &swap_active_head, list) {
+		if (found || !(si->flags & SWP_WRITEOK) ||
+		    (type >= 0 && si->type != type) ||
+		    !si->swap_file || !S_ISBLK(file_inode(si->swap_file)->i_mode) ||
+		    !si->bdev || !si->bdev->bd_disk ||
+		    strcmp(si->bdev->bd_disk->disk_name, "zram0")) {
+			found = false;
+			break;
+		}
+		found = true;
+	}
+	spin_unlock(&swap_lock);
+	return found && get_nr_swap_pages() >=
+		(long)(SZ_256M >> PAGE_SHIFT) + (type < 0);
+}
+#endif
 
 static DEFINE_MUTEX(swapon_mutex);
 

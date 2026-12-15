@@ -101,5 +101,8 @@ obj-$(CONFIG_CMA_DEBUGFS) += cma_debug.o
 obj-$(CONFIG_USERFAULTFD) += userfaultfd.o
 obj-$(CONFIG_IDLE_PAGE_TRACKING) += page_idle.o
 obj-$(CONFIG_FRAME_VECTOR) += frame_vector.o
+# On sagit only the authenticated /proc/<pid>/reclaim request may scan.
+ifneq ($(CONFIG_MACH_SAGIT),y)
 obj-$(CONFIG_PROCESS_RECLAIM)	+= process_reclaim.o
+endif
 obj-$(CONFIG_HARDENED_USERCOPY) += usercopy.o

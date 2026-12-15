@@ -243,7 +243,12 @@ schedtune_accept_deltas(int nrg_delta, int cap_delta,
  *    implementation especially for the computation of the per-CPU boost
  *    value
  */
+#ifdef CONFIG_MACH_SAGIT
+/* Root plus foreground, background, top-app, rt, camera-daemon, nnapi-hal. */
+#define BOOSTGROUPS_COUNT 7
+#else
 #define BOOSTGROUPS_COUNT 6
+#endif
 
 /* Array of configured boostgroups */
 static struct schedtune *allocated_group[BOOSTGROUPS_COUNT] = {

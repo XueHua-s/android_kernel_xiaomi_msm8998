@@ -188,7 +188,8 @@ static void swap_fn(struct work_struct *work)
 		if (!nr_to_reclaim)
 			nr_to_reclaim = 1;
 
-		rp = reclaim_task_anon(selected[si].p, nr_to_reclaim);
+		rp = (struct reclaim_param){ .nr_to_reclaim = nr_to_reclaim };
+		reclaim_task_anon(selected[si].p, &rp);
 
 		trace_process_reclaim(selected[si].tasksize,
 				selected[si].oom_score_adj, rp.nr_scanned,

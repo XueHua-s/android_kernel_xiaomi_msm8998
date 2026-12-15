@@ -1508,112 +1508,306 @@ const struct file_operations proc_pagemap_operations = {
 #endif /* CONFIG_PROC_PAGE_MONITOR */
 
 #ifdef CONFIG_PROCESS_RECLAIM
+#ifdef CONFIG_MACH_SAGIT
+#define SAGIT_LMKD_UID		1069U
+#define SAGIT_APP_OFFSET	100000U
+#define SAGIT_MIN_ADJ		900
+#define SAGIT_MIN_AGE_NS	(30ULL * NSEC_PER_SEC)
+#define SAGIT_PAGE_LIMIT	8192
+#define SAGIT_VMA_LIMIT		4096
+#define SAGIT_CMD		"sagit_anon:"
+
+static bool sagit_uid_matches(const struct cred *cred, unsigned int uid)
+{
+	kuid_t id = KUIDT_INIT(uid);
+
+	return cred->user_ns == &init_user_ns &&
+		uid_eq(cred->uid, id) && uid_eq(cred->euid, id) &&
+		uid_eq(cred->suid, id) && uid_eq(cred->fsuid, id);
+}
+
+static bool sagit_reclaim_caller(void)
+{
+	return sagit_uid_matches(current_cred(), SAGIT_LMKD_UID) &&
+		capable(CAP_DAC_OVERRIDE);
+}
+
+static int sagit_parse_reclaim(const char *cmd, size_t len, unsigned int *uid)
+{
+	const size_t prefix = sizeof(SAGIT_CMD) - 1;
+	unsigned int app;
+	size_t i;
+
+	if (len <= prefix || len > prefix + 10 ||
+	    memcmp(cmd, SAGIT_CMD, prefix))
+		return -EINVAL;
+	for (i = prefix; i < len; i++)
+		if (!isdigit(cmd[i]))
+			return -EINVAL;
+	if (kstrtouint(cmd + prefix, 10, uid) || *uid > INT_MAX)
+		return -EINVAL;
+
+	app = *uid % SAGIT_APP_OFFSET;
+	return app >= 10000 && app <= 19999 ? 0 : -EPERM;
+}
+
+/* The caller pins the task and its mm. Never look it up by numeric pid. */
+static int sagit_reclaim_status(struct reclaim_param *rp, struct mm_struct *mm)
+{
+	struct task_struct *task = rp->target;
+	u64 now = ktime_get_boot_ns();
+	unsigned long flags;
+	int ret = -ESRCH;
+
+	if (fatal_signal_pending(current))
+		return -EINTR;
+
+	task_lock(task);
+	if (!pid_alive(task) || !thread_group_leader(task) ||
+	    task->mm != mm || task->exit_state ||
+	    (task->flags & (PF_KTHREAD | PF_EXITING)) ||
+	    !lock_task_sighand(task, &flags))
+		goto unlock;
+
+	if (!signal_group_exit(task->signal) && !fatal_signal_pending(task) &&
+	    !test_tsk_thread_flag(task, TIF_MEMDIE)) {
+		rcu_read_lock();
+		if (!sagit_uid_matches(__task_cred(task), rp->expected_uid))
+			ret = -EPERM;
+		/* Cover PID reuse before open during the 30 s userspace lease. */
+		else if (task->signal->oom_score_adj < SAGIT_MIN_ADJ ||
+			 now < task->real_start_time ||
+			 now - task->real_start_time < SAGIT_MIN_AGE_NS)
+			ret = -EAGAIN;
+		else
+			ret = 0;
+		rcu_read_unlock();
+	}
+	unlock_task_sighand(task, &flags);
+unlock:
+	task_unlock(task);
+	if (!ret && !sagit_reclaim_zram_ready(-1))
+		return -ENOSPC;
+	return ret;
+}
+
+static bool sagit_reclaim_page(struct page *page)
+{
+	return PageAnon(page) && PageSwapBacked(page) &&
+		!PageKsm(page) && !PageCompound(page) &&
+		!PageSwapCache(page) && !PageUnevictable(page) &&
+		!PageMlocked(page) && page_mapcount(page) == 1;
+}
+
+static void sagit_putback_batch(struct list_head *pages)
+{
+	struct page *page, *next;
+
+	list_for_each_entry_safe(page, next, pages, lru) {
+		list_del(&page->lru);
+		dec_zone_page_state(page, NR_ISOLATED_ANON +
+				    page_is_file_cache(page));
+		putback_lru_page(page);
+	}
+}
+#endif
+
 static int reclaim_pte_range(pmd_t *pmd, unsigned long addr,
 				unsigned long end, struct mm_walk *walk)
 {
 	struct reclaim_param *rp = walk->private;
 	struct vm_area_struct *vma = rp->vma;
-	pte_t *pte, ptent;
+	pte_t *pte, *start, ptent;
 	spinlock_t *ptl;
 	struct page *page;
 	LIST_HEAD(page_list);
-	int isolated;
-	int reclaimed;
+	int isolated, reclaimed, limit;
+#ifdef CONFIG_MACH_SAGIT
+	int ret;
 
-	split_huge_page_pmd(vma, addr, pmd);
-	if (pmd_trans_unstable(pmd) || !rp->nr_to_reclaim)
+	if (pmd_trans_huge(*pmd))
 		return 0;
-cont:
-	isolated = 0;
-	pte = pte_offset_map_lock(vma->vm_mm, pmd, addr, &ptl);
-	for (; addr != end; pte++, addr += PAGE_SIZE) {
-		ptent = *pte;
-		if (!pte_present(ptent))
-			continue;
+#else
+	split_huge_page_pmd(vma, addr, pmd);
+#endif
+	while (addr < end) {
+		if (rp->nr_to_reclaim <= 0)
+			return 1;
+		if (pmd_trans_unstable(pmd))
+			return 0;
+#ifdef CONFIG_MACH_SAGIT
+		if (rp->nr_scanned >= SAGIT_PAGE_LIMIT)
+			return 1;
+		ret = sagit_reclaim_status(rp, walk->mm);
+		if (ret)
+			return ret;
+#endif
+		limit = min_t(int, SWAP_CLUSTER_MAX, rp->nr_to_reclaim);
+		isolated = 0;
+		start = pte_offset_map_lock(vma->vm_mm, pmd, addr, &ptl);
+		for (pte = start; addr < end && isolated < limit;
+		     pte++, addr += PAGE_SIZE) {
+#ifdef CONFIG_MACH_SAGIT
+			/* Count every visited PTE, including skipped entries. */
+			if (rp->nr_scanned >= SAGIT_PAGE_LIMIT)
+				break;
+			rp->nr_scanned++;
+#endif
+			ptent = *pte;
+			if (!pte_present(ptent))
+				continue;
+			page = vm_normal_page(vma, addr, ptent);
+			if (!page)
+				continue;
+#ifdef CONFIG_MACH_SAGIT
+			if (!sagit_reclaim_page(page))
+				continue;
+#endif
+			if (isolate_lru_page(page))
+				continue;
 
-		page = vm_normal_page(vma, addr, ptent);
-		if (!page)
+			list_add(&page->lru, &page_list);
+			inc_zone_page_state(page, NR_ISOLATED_ANON +
+					    page_is_file_cache(page));
+			isolated++;
+#ifndef CONFIG_MACH_SAGIT
+			rp->nr_scanned++;
+#endif
+		}
+		pte_unmap_unlock(start, ptl);
+		if (!isolated)
 			continue;
-
-		if (isolate_lru_page(page))
-			continue;
-
-		list_add(&page->lru, &page_list);
-		inc_zone_page_state(page, NR_ISOLATED_ANON +
-				page_is_file_cache(page));
-		isolated++;
-		rp->nr_scanned++;
-		if ((isolated >= SWAP_CLUSTER_MAX) || !rp->nr_to_reclaim)
-			break;
+#ifdef CONFIG_MACH_SAGIT
+		ret = sagit_reclaim_status(rp, walk->mm);
+		if (ret) {
+			sagit_putback_batch(&page_list);
+			return ret;
+		}
+#endif
+		reclaimed = reclaim_pages_from_list(&page_list, vma);
+		rp->nr_reclaimed += reclaimed;
+		rp->nr_to_reclaim = max(0, rp->nr_to_reclaim - reclaimed);
+		cond_resched();
 	}
-	pte_unmap_unlock(pte - 1, ptl);
-	reclaimed = reclaim_pages_from_list(&page_list, vma);
-	rp->nr_reclaimed += reclaimed;
-	rp->nr_to_reclaim -= reclaimed;
-	if (rp->nr_to_reclaim < 0)
-		rp->nr_to_reclaim = 0;
-
-	if (rp->nr_to_reclaim && (addr != end))
-		goto cont;
-
-	cond_resched();
 	return 0;
 }
 
+/* Both callers hold a task reference and supply a fresh, zeroed request. */
+int reclaim_task_anon(struct task_struct *task, struct reclaim_param *rp)
+{
+	struct mm_struct *mm;
+	struct vm_area_struct *vma;
+	struct mm_walk reclaim_walk = {
+		.pmd_entry = reclaim_pte_range,
+		.private = rp,
+	};
+	int ret = 0;
+#ifdef CONFIG_MACH_SAGIT
+	unsigned int vmas = 0;
+
+	if (!sagit_reclaim_caller() || rp->nr_to_reclaim > SAGIT_PAGE_LIMIT)
+		return -EPERM;
+	rp->target = task;
+#endif
+	if (rp->nr_to_reclaim <= 0)
+		return -EINVAL;
+	mm = get_task_mm(task);
+	if (!mm)
+		return -ESRCH;
+	reclaim_walk.mm = mm;
+#ifdef CONFIG_MACH_SAGIT
+	/* Leave a busy foreground transition alone instead of waiting for it. */
+	if (!down_read_trylock(&mm->mmap_sem)) {
+		mmput(mm);
+		return -EAGAIN;
+	}
+	ret = sagit_reclaim_status(rp, mm);
+	if (ret)
+		goto unlock;
+#else
+	down_read(&mm->mmap_sem);
+#endif
+	for (vma = mm->mmap; vma && rp->nr_to_reclaim; vma = vma->vm_next) {
+		unsigned long end = vma->vm_end;
+
+#ifdef CONFIG_MACH_SAGIT
+		if (++vmas > SAGIT_VMA_LIMIT || rp->nr_scanned >= SAGIT_PAGE_LIMIT)
+			break;
+		if (!vma->anon_vma ||
+		    (vma->vm_flags & (VM_SPECIAL | VM_SHARED |
+				      VM_LOCKONFAULT | VM_DONTDUMP)))
+			continue;
+		/* Bound traversal even when an app reserves a sparse address range. */
+		end = min(end, vma->vm_start + SAGIT_PAGE_LIMIT * PAGE_SIZE);
+#endif
+		if (is_vm_hugetlb_page(vma) || vma->vm_file ||
+		    (vma->vm_flags & VM_LOCKED))
+			continue;
+		rp->vma = vma;
+		ret = walk_page_range(vma->vm_start, end, &reclaim_walk);
+		if (ret)
+			break;
+	}
+	if (rp->nr_scanned)
+		flush_tlb_mm(mm);
+#ifdef CONFIG_MACH_SAGIT
+unlock:
+#endif
+	up_read(&mm->mmap_sem);
+	mmput(mm);
+	rp->vma = NULL;
+	return ret < 0 ? ret : 0;
+}
+
+#ifdef CONFIG_MACH_SAGIT
+static int sagit_reclaim_open(struct inode *inode, struct file *file)
+{
+	if (!sagit_reclaim_caller())
+		return -EPERM;
+	return nonseekable_open(inode, file);
+}
+
+static ssize_t reclaim_write(struct file *file, const char __user *buf,
+			     size_t count, loff_t *ppos)
+{
+	struct reclaim_param rp = { .nr_to_reclaim = SAGIT_PAGE_LIMIT };
+	char cmd[sizeof(SAGIT_CMD) + 10];
+	struct task_struct *task;
+	int ret;
+
+	if (!sagit_reclaim_caller())
+		return -EPERM;
+	if (!count || count >= sizeof(cmd))
+		return -EINVAL;
+	if (copy_from_user(cmd, buf, count))
+		return -EFAULT;
+	cmd[count] = '\0';
+	ret = sagit_parse_reclaim(cmd, count, &rp.expected_uid);
+	if (ret)
+		return ret;
+
+	/* The proc inode holds a struct pid even after numeric PID reuse. */
+	task = get_proc_task(file_inode(file));
+	if (!task)
+		return -ESRCH;
+	if (!mutex_trylock(&task->signal->cred_guard_mutex)) {
+		ret = -EAGAIN;
+	} else {
+		ret = reclaim_task_anon(task, &rp);
+		mutex_unlock(&task->signal->cred_guard_mutex);
+	}
+	put_task_struct(task);
+	if (ret)
+		return ret;
+	return count;
+}
+#else
 enum reclaim_type {
 	RECLAIM_FILE,
 	RECLAIM_ANON,
 	RECLAIM_ALL,
 	RECLAIM_RANGE,
 };
-
-struct reclaim_param reclaim_task_anon(struct task_struct *task,
-		int nr_to_reclaim)
-{
-	struct mm_struct *mm;
-	struct vm_area_struct *vma;
-	struct mm_walk reclaim_walk = {};
-	struct reclaim_param rp;
-
-	rp.nr_reclaimed = 0;
-	rp.nr_scanned = 0;
-	get_task_struct(task);
-	mm = get_task_mm(task);
-	if (!mm)
-		goto out;
-
-	reclaim_walk.mm = mm;
-	reclaim_walk.pmd_entry = reclaim_pte_range;
-
-	rp.nr_to_reclaim = nr_to_reclaim;
-	reclaim_walk.private = &rp;
-
-	down_read(&mm->mmap_sem);
-	for (vma = mm->mmap; vma; vma = vma->vm_next) {
-		if (is_vm_hugetlb_page(vma))
-			continue;
-
-		if (vma->vm_file)
-			continue;
-
-		if (vma->vm_flags & VM_LOCKED)
-			continue;
-
-		if (!rp.nr_to_reclaim)
-			break;
-
-		rp.vma = vma;
-		walk_page_range(vma->vm_start, vma->vm_end,
-			&reclaim_walk);
-	}
-
-	flush_tlb_mm(mm);
-	up_read(&mm->mmap_sem);
-	mmput(mm);
-out:
-	put_task_struct(task);
-	return rp;
-}
 
 static ssize_t reclaim_write(struct file *file, const char __user *buf,
 				size_t count, loff_t *ppos)
@@ -1627,7 +1821,7 @@ static ssize_t reclaim_write(struct file *file, const char __user *buf,
 	struct mm_walk reclaim_walk = {};
 	unsigned long start = 0;
 	unsigned long end = 0;
-	struct reclaim_param rp;
+	struct reclaim_param rp = {};
 
 	memset(buffer, 0, sizeof(buffer));
 	if (count > sizeof(buffer) - 1)
@@ -1689,7 +1883,7 @@ static ssize_t reclaim_write(struct file *file, const char __user *buf,
 	reclaim_walk.mm = mm;
 	reclaim_walk.pmd_entry = reclaim_pte_range;
 
-	rp.nr_to_reclaim = ~0;
+	rp.nr_to_reclaim = INT_MAX;
 	rp.nr_reclaimed = 0;
 	reclaim_walk.private = &rp;
 
@@ -1699,8 +1893,10 @@ static ssize_t reclaim_write(struct file *file, const char __user *buf,
 		while (vma) {
 			if (vma->vm_start > end)
 				break;
-			if (is_vm_hugetlb_page(vma))
+			if (is_vm_hugetlb_page(vma)) {
+				vma = vma->vm_next;
 				continue;
+			}
 
 			rp.vma = vma;
 			walk_page_range(max(vma->vm_start, start),
@@ -1736,9 +1932,16 @@ out_err:
 	return -EINVAL;
 }
 
+#endif
+
 const struct file_operations proc_reclaim_operations = {
 	.write		= reclaim_write,
+#ifdef CONFIG_MACH_SAGIT
+	.open		= sagit_reclaim_open,
+	.llseek		= no_llseek,
+#else
 	.llseek		= noop_llseek,
+#endif
 };
 #endif
 

@@ -157,11 +157,13 @@ void __delete_from_swap_cache(struct page *page)
 /**
  * add_to_swap - allocate swap space for a page
  * @page: page we want to move to swap
+ * @list: list for split pages
+ * @targeted: per-process reclaim, subject to sagit swap restrictions
  *
  * Allocate swap space for the page and add the page to the
  * swap cache.  Caller needs to hold the page lock. 
  */
-int add_to_swap(struct page *page, struct list_head *list)
+int add_to_swap(struct page *page, struct list_head *list, bool targeted)
 {
 	swp_entry_t entry;
 	int err;
@@ -172,6 +174,12 @@ int add_to_swap(struct page *page, struct list_head *list)
 	entry = get_swap_page();
 	if (!entry.val)
 		return 0;
+#if defined(CONFIG_MACH_SAGIT) && defined(CONFIG_PROCESS_RECLAIM)
+	if (targeted && !sagit_reclaim_zram_ready(swp_type(entry))) {
+		swapcache_free(entry);
+		return 0;
+	}
+#endif
 
 	if (unlikely(PageTransHuge(page)))
 		if (unlikely(split_huge_page_to_list(page, list))) {

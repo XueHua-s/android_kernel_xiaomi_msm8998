@@ -2415,9 +2415,12 @@ struct reclaim_param {
 	int nr_to_reclaim;
 	/* pages reclaimed */
 	int nr_reclaimed;
+#ifdef CONFIG_MACH_SAGIT
+	struct task_struct *target;
+	unsigned int expected_uid;
+#endif
 };
-extern struct reclaim_param reclaim_task_anon(struct task_struct *task,
-		int nr_to_reclaim);
+extern int reclaim_task_anon(struct task_struct *task, struct reclaim_param *rp);
 #endif
 
 #endif /* __KERNEL__ */

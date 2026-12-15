@@ -225,6 +225,13 @@ config CPU_FREQ_GOV_CONSERVATIVE
 
 	  If in doubt, say N.
 
+config SAGIT_GAME_VOTE
+	bool "Bounded game-loading frequency floors for sagit"
+	depends on MACH_SAGIT && ARM64 && CPU_FREQ && SMP && HIGH_RES_TIMERS
+	help
+	  Allow a short-lived extra frequency floor on online CPU clusters.
+	  Keep the current policy maximum and all thermal restrictions.
+
 config SAGIT_THERMAL_VOTE
 	bool "Independent big-cluster frequency ceiling for sagit"
 	depends on MACH_SAGIT && CPU_FREQ && SMP

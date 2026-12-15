@@ -1,6 +1,7 @@
 # CPUfreq core
 obj-$(CONFIG_CPU_FREQ)			+= cpufreq.o freq_table.o cpufreq_governor_attr_set.o
 
+obj-$(CONFIG_SAGIT_GAME_VOTE) += sagit_game_vote.o
 obj-$(CONFIG_SAGIT_THERMAL_VOTE) += sagit_thermal_vote.o
 
 # CPUfreq stats

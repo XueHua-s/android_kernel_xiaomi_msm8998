@@ -730,10 +730,15 @@ config FORCE_ALLOC_FROM_DMA_ZONE
 
 config PROCESS_RECLAIM
 	bool "Enable process reclaim"
-	depends on PROC_FS
+	depends on PROC_FS && MMU
+	depends on !MACH_SAGIT || (SWAP && ZRAM=y)
 	default n
 	help
-	 It allows to reclaim pages of the process by /proc/pid/reclaim.
+	 On sagit only LMKD may request bounded anonymous-page reclaim
+	 for a cached app. The sole command is sagit_anon:<decimal UID>.
+	 The automatic vmpressure worker is not included on this device.
+
+	 On other targets the legacy /proc/pid/reclaim commands are:
 
 	 (echo file > /proc/PID/reclaim) reclaims file-backed pages only.
 	 (echo anon > /proc/PID/reclaim) reclaims anonymous pages only.
@@ -742,7 +747,7 @@ config PROCESS_RECLAIM
 	 (echo addr size-byte > /proc/PID/reclaim) reclaims pages in
 	 (addr, addr + size-bytes) of the process.
 
-	 Any other vaule is ignored.
+	 Other commands return an error.
 
 config VM_MAX_READAHEAD
 	int "default max readahead window size"
