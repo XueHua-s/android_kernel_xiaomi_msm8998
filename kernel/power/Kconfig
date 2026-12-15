@@ -140,6 +140,15 @@ config PM_WAKELOCKS
 	Allow user space to create, activate and deactivate wakeup source
 	objects with the help of a sysfs-based interface.
 
+config BOEFFLA_WL_BLOCKER
+	bool "Boeffla wakelock blocker for sagit network sources"
+	depends on PM_SLEEP
+	help
+	  Filter persistent and timed hold requests for a fixed list of
+	  network wakeup sources. Use boeffla_wl_blocker.enabled=0 to boot
+	  without filtering if radio or notification problems appear.
+	  Changing the enabled parameter never releases an existing hold.
+
 config PM_WAKELOCKS_LIMIT
 	int "Maximum number of user space wakeup sources (0 = no limit)"
 	range 0 100000

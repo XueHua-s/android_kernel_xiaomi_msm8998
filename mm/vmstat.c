@@ -1210,7 +1210,7 @@ static bool is_zone_first_populated(pg_data_t *pgdat, struct zone *zone)
 {
 	int zid;
 
-	for (zid = ZONE_NORMAL; zid < MAX_NR_ZONES; zid++) {
+	for (zid = 0; zid < MAX_NR_ZONES; zid++) {
 		struct zone *compare = &pgdat->node_zones[zid];
 
 		if (populated_zone(compare))
@@ -1229,8 +1229,8 @@ static void zoneinfo_show_print(struct seq_file *m, pg_data_t *pgdat,
 		seq_printf(m, "\n  per-node stats");
 		for (i = 0; i < NR_VM_ZONE_STAT_ITEMS; i++) {
 			seq_printf(m, "\n      %-12s %lu",
-				vmstat_text[i + NR_VM_ZONE_STAT_ITEMS],
-				node_page_state(pgdat, i));
+				vmstat_text[i],
+				node_page_state(pgdat->node_id, i));
 		}
 	}
 	seq_printf(m,
@@ -1369,6 +1369,20 @@ static void *vmstat_next(struct seq_file *m, void *arg, loff_t *pos)
 	return (unsigned long *)m->private + *pos;
 }
 
+#ifdef CONFIG_VM_EVENT_COUNTERS
+/* FOR_ALL_ZONES() ends with ZONE_MOVABLE, even on a DMA-only node. */
+static unsigned long vmstat_zone_total(const unsigned long *events,
+				       enum vm_event_item last)
+{
+	unsigned long total = 0;
+	int i;
+
+	for (i = 0; i <= ZONE_MOVABLE; i++)
+		total += events[last - i];
+	return total;
+}
+#endif
+
 static int vmstat_show(struct seq_file *m, void *arg)
 {
 	unsigned long *l = arg;
@@ -1377,6 +1391,20 @@ static int vmstat_show(struct seq_file *m, void *arg)
 	seq_puts(m, vmstat_text[off]);
 	seq_put_decimal_ull(m, " ", *l);
 	seq_putc(m, '\n');
+#ifdef CONFIG_VM_EVENT_COUNTERS
+	/* Keep the original zone fields and append totals from this snapshot. */
+	if (off + 1 == ARRAY_SIZE(vmstat_text)) {
+		const unsigned long *events = m->private;
+
+		events += NR_VM_ZONE_STAT_ITEMS + NR_VM_WRITEBACK_STAT_ITEMS;
+		seq_printf(m, "pgrefill %lu\n",
+			   vmstat_zone_total(events, PGREFILL_MOVABLE));
+		seq_printf(m, "pgscan_kswapd %lu\n",
+			   vmstat_zone_total(events, PGSCAN_KSWAPD_MOVABLE));
+		seq_printf(m, "pgscan_direct %lu\n",
+			   vmstat_zone_total(events, PGSCAN_DIRECT_MOVABLE));
+	}
+#endif
 	return 0;
 }
 

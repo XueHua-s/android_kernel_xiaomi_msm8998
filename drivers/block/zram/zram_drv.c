@@ -40,7 +40,8 @@ static DEFINE_IDR(zram_index_idr);
 static DEFINE_MUTEX(zram_index_mutex);
 
 static int zram_major;
-static const char *default_compressor = "lzo";
+static const char * const default_compressor =
+	IS_ENABLED(CONFIG_ZRAM_DEF_COMP_LZ4) ? "lz4" : "lzo";
 
 /* Module params (documentation at end) */
 static unsigned int num_devices = 1;

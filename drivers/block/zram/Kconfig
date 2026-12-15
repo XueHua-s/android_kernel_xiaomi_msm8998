@@ -14,6 +14,13 @@ config ZRAM
 
 	  See Documentation/blockdev/zram.txt for more information.
 
+config ZRAM_DEF_COMP_LZ4
+	bool "Use LZ4 as the default zram compressor"
+	depends on ZRAM && CRYPTO_LZ4=y
+	help
+	  Start new zram disks with LZ4. Other available compressors
+	  can be selected via comp_algorithm before setting the disk size.
+
 config ZRAM_WRITEBACK
        bool "Write back incompressible page to backing device"
        depends on ZRAM

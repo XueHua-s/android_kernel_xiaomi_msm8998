@@ -20,6 +20,7 @@
 #include <trace/events/power.h>
 
 #include "power.h"
+#include "boeffla_wl_blocker.h"
 
 /*
  * If set, the suspend/hibernate code will abort transitions to a sleep state
@@ -582,7 +583,7 @@ void __pm_stay_awake(struct wakeup_source *ws)
 {
 	unsigned long flags;
 
-	if (!ws)
+	if (!ws || boeffla_wl_blocked(ws->name))
 		return;
 
 	spin_lock_irqsave(&ws->lock, flags);
@@ -769,7 +770,8 @@ void __pm_wakeup_event(struct wakeup_source *ws, unsigned int msec)
 	unsigned long flags;
 	unsigned long expires;
 
-	if (!ws)
+	/* A zero-duration report records the event but holds no lock. */
+	if (!ws || (msec && boeffla_wl_blocked(ws->name)))
 		return;
 
 	spin_lock_irqsave(&ws->lock, flags);

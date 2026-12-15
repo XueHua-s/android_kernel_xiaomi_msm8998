@@ -612,6 +612,223 @@ static int notify_on_release(const struct cgroup *cgrp)
 			;						\
 		else
 
+/*
+ * Cgroup v2 freezer, adapted from Roman Gushchin's upstream implementation
+ * (76f969e8948d). Keep the v1 controller and the system freezer independent.
+ *
+ * This tree has neither exact css_set task counts nor descendant counts.
+ * Count tasks and direct children instead. A parent can only become frozen
+ * once its own tasks AND all of its children have entered that state.
+ */
+static void cgroup_update_frozen(struct cgroup *cgrp)
+{
+	lockdep_assert_held(&css_set_lock);
+
+	while (cgrp) {
+		struct cgroup_freezer_state *f = &cgrp->freezer;
+		bool frozen = test_bit(CGRP_FREEZE, &cgrp->flags) &&
+			      f->nr_tasks == f->nr_frozen_tasks &&
+			      f->nr_children == f->nr_frozen_children;
+
+		if (frozen == test_bit(CGRP_FROZEN, &cgrp->flags))
+			break;
+
+		if (frozen)
+			set_bit(CGRP_FROZEN, &cgrp->flags);
+		else
+			clear_bit(CGRP_FROZEN, &cgrp->flags);
+		cgroup_file_notify(&cgrp->events_file);
+
+		cgrp = cgroup_parent(cgrp);
+		if (cgrp)
+			cgrp->freezer.nr_frozen_children += frozen ? 1 : -1;
+	}
+}
+
+/* Count job-control stops, ptrace stops and vfork waits as frozen too. */
+void cgroup_enter_frozen(void)
+{
+	struct cgroup *cgrp;
+
+	if (current->frozen || (current->flags & PF_KTHREAD))
+		return;
+
+	spin_lock_irq(&css_set_lock);
+	cgrp = task_dfl_cgroup(current);
+	WRITE_ONCE(current->frozen, true);
+	cgrp->freezer.nr_frozen_tasks++;
+	cgroup_update_frozen(cgrp);
+	spin_unlock_irq(&css_set_lock);
+}
+
+void cgroup_leave_frozen(bool always_leave)
+{
+	struct cgroup *cgrp;
+
+	if (!current->frozen)
+		return;
+
+	spin_lock_irq(&css_set_lock);
+	cgrp = task_dfl_cgroup(current);
+	if (always_leave || !test_bit(CGRP_FREEZE, &cgrp->flags)) {
+		WRITE_ONCE(current->frozen, false);
+		cgrp->freezer.nr_frozen_tasks--;
+		cgroup_update_frozen(cgrp);
+	} else {
+		/* A concurrent freeze must trap us before we reach userspace. */
+		spin_lock(&current->sighand->siglock);
+		current->jobctl |= JOBCTL_TRAP_FREEZE;
+		set_thread_flag(TIF_SIGPENDING);
+		spin_unlock(&current->sighand->siglock);
+	}
+	spin_unlock_irq(&css_set_lock);
+}
+
+/*
+ * Freeze or unfreeze the task by setting or clearing the JOBCTL_TRAP_FREEZE
+ * jobctl bit.
+ */
+static void cgroup_freeze_task(struct task_struct *task, bool freeze)
+{
+	unsigned long flags;
+
+	/* If the task is about to die, don't bother with freezing it. */
+	if (!lock_task_sighand(task, &flags))
+		return;
+
+	if (freeze) {
+		task->jobctl |= JOBCTL_TRAP_FREEZE;
+		signal_wake_up(task, false);
+	} else if (task->jobctl & JOBCTL_TRAP_FREEZE) {
+		task->jobctl &= ~JOBCTL_TRAP_FREEZE;
+		wake_up_process(task);
+	}
+
+	unlock_task_sighand(task, &flags);
+}
+
+/*
+ * Freeze or unfreeze all tasks in the given cgroup.
+ */
+static void cgroup_do_freeze(struct cgroup *cgrp, bool freeze)
+{
+	struct css_task_iter it;
+	struct task_struct *task;
+
+	lockdep_assert_held(&cgroup_mutex);
+
+	spin_lock_irq(&css_set_lock);
+	if (freeze)
+		set_bit(CGRP_FREEZE, &cgrp->flags);
+	else
+		clear_bit(CGRP_FREEZE, &cgrp->flags);
+	spin_unlock_irq(&css_set_lock);
+
+	css_task_iter_start(&cgrp->self, &it);
+	while ((task = css_task_iter_next(&it))) {
+		/*
+		 * Ignore kernel threads here. Freezing cgroups containing
+		 * kthreads isn't supported.
+		 */
+		if (task->flags & PF_KTHREAD)
+			continue;
+		cgroup_freeze_task(task, freeze);
+	}
+	css_task_iter_end(&it);
+
+	/*
+	 * Cgroup state should be revisited here to cover empty leaf cgroups
+	 * and cgroups which descendants are already in the desired state.
+	 */
+	spin_lock_irq(&css_set_lock);
+	cgroup_update_frozen(cgrp);
+	spin_unlock_irq(&css_set_lock);
+}
+
+/* Migrations between v1 css_sets may leave the v2 cgroup unchanged. */
+static void cgroup_freezer_migrate_task(struct task_struct *task,
+					struct cgroup *src, struct cgroup *dst)
+{
+	bool freezing;
+
+	lockdep_assert_held(&css_set_lock);
+
+	if (src == dst)
+		return;
+
+	src->freezer.nr_tasks--;
+	dst->freezer.nr_tasks++;
+	if (task->frozen) {
+		src->freezer.nr_frozen_tasks--;
+		dst->freezer.nr_frozen_tasks++;
+	}
+	freezing = test_bit(CGRP_FREEZE, &dst->flags);
+	if (!freezing && !test_bit(CGRP_FREEZE, &src->flags))
+		return;
+
+	cgroup_update_frozen(dst);
+	cgroup_update_frozen(src);
+	if (!(task->flags & PF_KTHREAD))
+		cgroup_freeze_task(task, freezing);
+}
+
+static void cgroup_freeze(struct cgroup *cgrp, bool freeze)
+{
+	struct cgroup_subsys_state *css;
+	struct cgroup *dsct;
+	bool applied = false;
+
+	lockdep_assert_held(&cgroup_mutex);
+
+	/*
+	 * Nothing changed? Just exit.
+	 */
+	if (cgrp->freezer.freeze == freeze)
+		return;
+
+	WRITE_ONCE(cgrp->freezer.freeze, freeze);
+
+	/*
+	 * Propagate changes downwards the cgroup tree.
+	 */
+	cgroup_for_each_live_descendant_pre(dsct, css, cgrp) {
+		if (freeze) {
+			dsct->freezer.e_freeze++;
+			/*
+			 * Already frozen because of ancestor's settings?
+			 */
+			if (dsct->freezer.e_freeze > 1)
+				continue;
+		} else {
+			dsct->freezer.e_freeze--;
+			/*
+			 * Still frozen because of ancestor's settings?
+			 */
+			if (dsct->freezer.e_freeze > 0)
+				continue;
+
+			WARN_ON_ONCE(dsct->freezer.e_freeze < 0);
+		}
+
+		/*
+		 * Do change actual state: freeze or unfreeze.
+		 */
+		cgroup_do_freeze(dsct, freeze);
+		applied = true;
+	}
+
+	/*
+	 * Even if the actual state hasn't changed, let's notify a user.
+	 * The state can be enforced by an ancestor cgroup: the cgroup
+	 * can already be in the desired state or it can be locked in the
+	 * opposite state, so that the transition will never happen.
+	 * In both cases it's better to notify a user, that there is
+	 * nothing to wait for.
+	 */
+	if (!applied)
+		cgroup_file_notify(&cgrp->events_file);
+}
+
 static void cgroup_release_agent(struct work_struct *work);
 static void check_for_release(struct cgroup *cgrp);
 
@@ -1969,6 +2186,7 @@ static void cgroup_enable_task_cg_lists(void)
 				css_set_update_populated(cset, true);
 			list_add_tail(&p->cg_list, &cset->tasks);
 			get_css_set(cset);
+			cset->dfl_cgrp->freezer.nr_tasks++;
 		}
 		spin_unlock(&p->sighand->siglock);
 	} while_each_thread(g, p);
@@ -2599,6 +2817,8 @@ static int cgroup_taskset_migrate(struct cgroup_taskset *tset,
 
 			get_css_set(to_cset);
 			css_set_move_task(task, from_cset, to_cset, true);
+			cgroup_freezer_migrate_task(task, from_cset->dfl_cgrp,
+						    to_cset->dfl_cgrp);
 			put_css_set_locked(from_cset);
 		}
 	}
@@ -3533,9 +3753,45 @@ out_unlock:
 
 static int cgroup_events_show(struct seq_file *seq, void *v)
 {
-	seq_printf(seq, "populated %d\n",
-		   cgroup_is_populated(seq_css(seq)->cgroup));
+	struct cgroup *cgrp = seq_css(seq)->cgroup;
+
+	seq_printf(seq, "populated %d\n", cgroup_is_populated(cgrp));
+	seq_printf(seq, "frozen %d\n", test_bit(CGRP_FROZEN, &cgrp->flags));
 	return 0;
+}
+
+static int cgroup_freeze_show(struct seq_file *seq, void *v)
+{
+	struct cgroup *cgrp = seq_css(seq)->cgroup;
+
+	seq_printf(seq, "%d\n", READ_ONCE(cgrp->freezer.freeze));
+
+	return 0;
+}
+
+static ssize_t cgroup_freeze_write(struct kernfs_open_file *of,
+				   char *buf, size_t nbytes, loff_t off)
+{
+	struct cgroup *cgrp;
+	ssize_t ret;
+	int freeze;
+
+	ret = kstrtoint(strstrip(buf), 0, &freeze);
+	if (ret)
+		return ret;
+
+	if (freeze < 0 || freeze > 1)
+		return -ERANGE;
+
+	cgrp = cgroup_kn_lock_live(of->kn, false);
+	if (!cgrp)
+		return -ENOENT;
+
+	cgroup_freeze(cgrp, freeze);
+
+	cgroup_kn_unlock(of->kn);
+
+	return nbytes;
 }
 
 static int cgroup_file_open(struct kernfs_open_file *of)
@@ -5096,6 +5352,12 @@ static struct cftype cgroup_dfl_base_files[] = {
 		.file_offset = offsetof(struct cgroup, events_file),
 		.seq_show = cgroup_events_show,
 	},
+	{
+		.name = "cgroup.freeze",
+		.flags = CFTYPE_NOT_ON_ROOT,
+		.seq_show = cgroup_freeze_show,
+		.write = cgroup_freeze_write,
+	},
 #ifdef CONFIG_PSI
 	{
 		.name = "io.pressure",
@@ -5492,6 +5754,19 @@ static struct cgroup *cgroup_create(struct cgroup *parent)
 
 	cgrp->self.serial_nr = css_serial_nr_next++;
 
+	if (cgroup_on_dfl(cgrp)) {
+		/* An empty child inherits all active ancestor requests. */
+		cgrp->freezer.e_freeze = parent->freezer.e_freeze;
+		spin_lock_irq(&css_set_lock);
+		parent->freezer.nr_children++;
+		if (cgrp->freezer.e_freeze) {
+			set_bit(CGRP_FREEZE, &cgrp->flags);
+			set_bit(CGRP_FROZEN, &cgrp->flags);
+			parent->freezer.nr_frozen_children++;
+		}
+		spin_unlock_irq(&css_set_lock);
+	}
+
 	/* allocation complete, commit to creation */
 	list_add_tail_rcu(&cgrp->self.sibling, &cgroup_parent(cgrp)->self.children);
 	atomic_inc(&root->nr_cgrps);
@@ -5716,6 +5991,14 @@ static int cgroup_destroy_locked(struct cgroup *cgrp)
 	spin_lock_irq(&css_set_lock);
 	list_for_each_entry(link, &cgrp->cset_links, cset_link)
 		link->cset->dead = true;
+	if (cgroup_on_dfl(cgrp)) {
+		struct cgroup *parent = cgroup_parent(cgrp);
+
+		parent->freezer.nr_children--;
+		if (test_bit(CGRP_FROZEN, &cgrp->flags))
+			parent->freezer.nr_frozen_children--;
+		cgroup_update_frozen(parent);
+	}
 	spin_unlock_irq(&css_set_lock);
 
 	/* initiate massacre of all css's */
@@ -6102,6 +6385,7 @@ static const struct file_operations proc_cgroupstats_operations = {
  */
 void cgroup_fork(struct task_struct *child)
 {
+	child->frozen = false;
 	RCU_INIT_POINTER(child->cgroups, &init_css_set);
 	INIT_LIST_HEAD(&child->cg_list);
 }
@@ -6199,6 +6483,19 @@ void cgroup_post_fork(struct task_struct *child)
 		if (list_empty(&child->cg_list)) {
 			get_css_set(cset);
 			css_set_move_task(child, NULL, cset, false);
+			cset->dfl_cgrp->freezer.nr_tasks++;
+		}
+
+		/* The new task is not runnable yet. Trap its first user return. */
+		cset = task_css_set(child);
+		if (unlikely(test_bit(CGRP_FREEZE, &cset->dfl_cgrp->flags))) {
+			if (!(child->flags & PF_KTHREAD)) {
+				spin_lock(&child->sighand->siglock);
+				child->jobctl |= JOBCTL_TRAP_FREEZE;
+				set_tsk_thread_flag(child, TIF_SIGPENDING);
+				spin_unlock(&child->sighand->siglock);
+			}
+			cgroup_update_frozen(cset->dfl_cgrp);
 		}
 		spin_unlock_irq(&css_set_lock);
 	}
@@ -6248,7 +6545,16 @@ void cgroup_exit(struct task_struct *tsk)
 	cset = task_css_set(tsk);
 
 	if (!list_empty(&tsk->cg_list)) {
+		struct cgroup *cgrp = cset->dfl_cgrp;
+
 		css_set_move_task(tsk, cset, NULL, false);
+		cgrp->freezer.nr_tasks--;
+		if (unlikely(tsk->frozen)) {
+			WRITE_ONCE(tsk->frozen, false);
+			cgrp->freezer.nr_frozen_tasks--;
+		}
+		if (unlikely(test_bit(CGRP_FREEZE, &cgrp->flags)))
+			cgroup_update_frozen(cgrp);
 	} else {
 		get_css_set(cset);
 	}
