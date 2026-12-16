@@ -3373,7 +3373,7 @@ static int ioctl_has_perm(const struct cred *cred, struct file *file,
 
 	isec = inode_security(inode);
 	rc = avc_has_extended_perms(ssid, isec->sid, isec->sclass,
-			requested, driver, xperm, &ad);
+			requested, driver, AVC_EXT_IOCTL, xperm, &ad);
 out:
 	return rc;
 }
@@ -4918,6 +4918,24 @@ static int selinux_tun_dev_open(void *security)
 	return 0;
 }
 
+static int nlmsg_sock_has_extended_perms(struct sock *sk, u32 perm, u16 type)
+{
+	struct sk_security_struct *sksec = sk->sk_security;
+	struct common_audit_data ad;
+	struct lsm_network_audit net = { 0 };
+
+	/* Match sock_has_perm() for kernel-created sockets and audit data. */
+	if (sksec->sid == SECINITSID_KERNEL)
+		return 0;
+
+	ad.type = LSM_AUDIT_DATA_NET;
+	ad.u.net = &net;
+	net.sk = sk;
+	return avc_has_extended_perms(current_sid(), sksec->sid, sksec->sclass,
+				      perm, type >> 8, AVC_EXT_NLMSG, type & 0xff,
+				      &ad);
+}
+
 static int selinux_nlmsg_perm(struct sock *sk, struct sk_buff *skb)
 {
 	int rc = 0;
@@ -4926,8 +4944,14 @@ static int selinux_nlmsg_perm(struct sock *sk, struct sk_buff *skb)
 	unsigned char *data = skb->data;
 	struct nlmsghdr *nlh;
 	struct sk_security_struct *sksec = sk->sk_security;
-	u16 sclass = sksec->sclass;
+	/* Use one capability snapshot for both lookup and enforcement. */
+	bool xperm = READ_ONCE(selinux_policycap_netlink_xperm);
+	u16 sclass;
 	u32 perm;
+
+	if (!sksec)
+		return -EFAULT;
+	sclass = sksec->sclass;
 
 	while (data_len >= nlmsg_total_size(0)) {
 		nlh = (struct nlmsghdr *)data;
@@ -4941,9 +4965,13 @@ static int selinux_nlmsg_perm(struct sock *sk, struct sk_buff *skb)
 		if (nlh->nlmsg_len < NLMSG_HDRLEN || nlh->nlmsg_len > data_len)
 			return 0;
 
-		rc = selinux_nlmsg_lookup(sclass, nlh->nlmsg_type, &perm);
+		rc = selinux_nlmsg_lookup(sclass, nlh->nlmsg_type, xperm, &perm);
 		if (rc == 0) {
-			rc = sock_has_perm(current, sk, perm);
+			if (xperm)
+				rc = nlmsg_sock_has_extended_perms(sk, perm,
+								 nlh->nlmsg_type);
+			else
+				rc = sock_has_perm(current, sk, perm);
 			if (rc)
 				return rc;
 		} else if (rc == -EINVAL) {
