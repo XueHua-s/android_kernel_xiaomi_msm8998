@@ -2484,7 +2484,8 @@ static inline int __security_genfs_sid(const char *fstype,
 				       u16 orig_sclass,
 				       u32 *sid)
 {
-	int len;
+	const bool binderfs = !strcmp(fstype, "binder");
+	size_t len;
 	u16 sclass;
 	struct genfs *genfs;
 	struct ocontext *c;
@@ -2507,10 +2508,21 @@ static inline int __security_genfs_sid(const char *fstype,
 		goto out;
 
 	for (c = genfs->head; c; c = c->next) {
+		if (c->v.sclass && sclass != c->v.sclass)
+			continue;
 		len = strlen(c->u.name);
-		if ((!c->v.sclass || sclass == c->v.sclass) &&
-		    (strncmp(c->u.name, path, len) == 0))
-			break;
+		if (strncmp(c->u.name, path, len))
+			continue;
+
+		/*
+		 * Binder device names share prefixes with unrelated nodes.
+		 * Match a complete component so /binder cannot label
+		 * /binder-control. Keep directory rules and the root fallback.
+		 */
+		if (binderfs && len && c->u.name[len - 1] != '/' &&
+		    path[len] && path[len] != '/')
+			continue;
+		break;
 	}
 
 	rc = -ENOENT;
