@@ -14,6 +14,7 @@
 #include <linux/mm.h>
 #include <linux/vmacache.h>
 #include <linux/shm.h>
+#include <linux/shmem_fs.h>
 #include <linux/mman.h>
 #include <linux/pagemap.h>
 #include <linux/swap.h>
@@ -1630,6 +1631,24 @@ unsigned long mmap_region(struct file *file, unsigned long addr,
 	int error;
 	struct rb_node **rb_link, *rb_parent;
 	unsigned long charged = 0;
+
+#ifdef CONFIG_TMPFS
+	/*
+	 * Check before vma_merge(), which can extend an earlier mapping
+	 * without calling ->mmap(). Keep existing writable mappings intact.
+	 * A new shared reader must never gain write access via mprotect().
+	 * Private mappings retain their normal copy-on-write semantics.
+	 */
+	if (file && (vm_flags & VM_SHARED)) {
+		int seals = shmem_get_seals(file);
+
+		if (seals >= 0 && (seals & F_SEAL_FUTURE_WRITE)) {
+			if (vm_flags & VM_WRITE)
+				return -EPERM;
+			vm_flags &= ~VM_MAYWRITE;
+		}
+	}
+#endif
 
 	/* Check against address space limit. */
 	if (!may_expand_vm(mm, len >> PAGE_SHIFT)) {
