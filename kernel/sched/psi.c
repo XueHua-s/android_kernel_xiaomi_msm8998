@@ -486,10 +486,22 @@ static u64 window_update(struct psi_window *win, u64 now, u64 value)
 	if (elapsed > win->size)
 		window_reset(win, now, value, growth);
 	else {
-		u32 remaining;
+		u64 remaining = win->size - elapsed;
+		u64 whole, fraction, high, rem;
 
-		remaining = win->size - elapsed;
-		growth += div64_u64(win->prev_growth * remaining, win->size);
+		/*
+		 * A 10s window needs 34 bits in ns. Even the product
+		 * of two in-window values can overflow u64. Divide out
+		 * whole windows first (polling may be late), then use
+		 * long division in base 2^16 for the fractional part.
+		 * Each remainder is below 10^10 and both products fit.
+		 */
+		whole = div64_u64_rem(win->prev_growth, win->size, &fraction);
+		high = div64_u64_rem(fraction * (remaining >> 16),
+				     win->size, &rem);
+		growth += whole * remaining + (high << 16);
+		growth += div64_u64((rem << 16) + fraction * (remaining & 0xffff),
+				    win->size);
 	}
 
 	return growth;
