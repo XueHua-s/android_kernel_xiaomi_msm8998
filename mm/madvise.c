@@ -72,6 +72,18 @@ static long madvise_behavior(struct vm_area_struct *vma,
 		}
 		new_flags &= ~VM_DONTCOPY;
 		break;
+	case MADV_WIPEONFORK:
+		/* Only private anonymous faults can supply fresh zeroes. */
+		if (vma->vm_file || !vma_is_anonymous(vma) ||
+		    (new_flags & (VM_SHARED | VM_IO | VM_PFNMAP | VM_MIXEDMAP))) {
+			error = -EINVAL;
+			goto out;
+		}
+		new_flags |= VM_WIPEONFORK;
+		break;
+	case MADV_KEEPONFORK:
+		new_flags &= ~VM_WIPEONFORK;
+		break;
 	case MADV_DONTDUMP:
 		new_flags |= VM_DONTDUMP;
 		break;
@@ -390,6 +402,8 @@ madvise_behavior_valid(int behavior)
 	switch (behavior) {
 	case MADV_DOFORK:
 	case MADV_DONTFORK:
+	case MADV_WIPEONFORK:
+	case MADV_KEEPONFORK:
 	case MADV_NORMAL:
 	case MADV_SEQUENTIAL:
 	case MADV_RANDOM:
@@ -440,6 +454,8 @@ madvise_behavior_valid(int behavior)
  *  MADV_DONTFORK - omit this area from child's address space when forking:
  *		typically, to avoid COWing pages pinned by get_user_pages().
  *  MADV_DOFORK - cancel MADV_DONTFORK: no longer omit this area when forking.
+ *  MADV_WIPEONFORK - keep the range mapped but zero-filled in each child.
+ *  MADV_KEEPONFORK - cancel MADV_WIPEONFORK for subsequent forks.
  *  MADV_MERGEABLE - the application recommends that KSM try to merge pages in
  *		this area with pages of identical content from other such areas.
  *  MADV_UNMERGEABLE- cancel MADV_MERGEABLE: no longer merge pages with others.
